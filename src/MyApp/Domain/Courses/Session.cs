@@ -1,6 +1,6 @@
 namespace MyApp.Domain.Courses;
 
-public sealed record Session
+public sealed class Session
 {
     public SessionId Id { get; private set; }
     public string Title { get; private set; } = string.Empty;

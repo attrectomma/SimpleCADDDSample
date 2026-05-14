@@ -1,5 +1,4 @@
 using MyApp.Data;
-using MyApp.Domain;
 using MyApp.Domain.Courses;
 
 namespace MyApp.Endpoints.Courses;
@@ -19,16 +18,9 @@ public static class RemoveCourseSessionEndpoint
             if (course is null)
                 return Results.NotFound();
 
-            try
-            {
-                course.RemoveSession(SessionId.From(sessionId));
-                await unitOfWork.SaveChangesAsync(cancellationToken);
-                return Results.NoContent();
-            }
-            catch (NotFoundException)
-            {
-                return Results.NotFound();
-            }
+            course.RemoveSession(SessionId.From(sessionId));
+            await unitOfWork.SaveChangesAsync(cancellationToken);
+            return Results.NoContent();
         })
         .WithName("RemoveCourseSession");
 

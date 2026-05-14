@@ -4,6 +4,7 @@ using MyApp.Data;
 using MyApp.Endpoints.Courses;
 using MyApp.Endpoints.Students;
 using MyApp.Endpoints.StudentCourseSubscription;
+using MyApp.Infrastructure;
 using MyApp.Services.StudentCourseSubscription;
 using Scalar.AspNetCore;
 
@@ -23,9 +24,14 @@ builder.Services.AddScoped<IStudentSubscriptionService, StudentSubscriptionServi
 
 builder.Services.AddValidatorsFromAssemblyContaining<Program>();
 
+builder.Services.AddProblemDetails();
+builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
+
 builder.Services.AddOpenApi();
 
 var app = builder.Build();
+
+app.UseExceptionHandler();
 
 app.MapOpenApi();
 app.MapScalarApiReference();

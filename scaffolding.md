@@ -14,6 +14,7 @@ Single .NET project
 ├── Domain/
 │   ├── Items/                               ← plural folder avoids type/namespace collision
 │   │   ├── ItemId.cs
+│   │   ├── Title.cs                         ← value object (even for simple strings)
 │   │   └── Item.cs
 │   ├── DomainException.cs
 │   └── NotFoundException.cs
@@ -31,6 +32,10 @@ Single .NET project
 ├── Services/
 │   └── (introduced only for cross-aggregate or complex logic)
 │
+├── Infrastructure/
+│   ├── GlobalExceptionHandler.cs
+│   └── Log.cs
+│
 ├── Endpoints/
 │   ├── Items/
 │   │   ├── CreateItemEndpoint.cs
@@ -43,9 +48,11 @@ Single .NET project
     └── MyApp.IntegrationTests/
         ├── IntegrationTestWebAppFactory.cs
         ├── IntegrationTestBase.cs
-        └── Endpoints/
-            └── Items/
-                └── ItemEndpointTests.cs
+        ├── Endpoints/
+        │   └── Items/
+        │       └── ItemEndpointTests.cs
+        └── Workflows/
+            └── ItemWorkflowTests.cs          ← journey/scenario tests
 ```
 
 ### Why plural Domain folders?
@@ -84,19 +91,18 @@ eliminate this ambiguity cleanly.
 
 ---
 
-## Concurrency & Consistency
+## Concurrency & Consistency (Opt-in)
 
-This architecture handles optimistic concurrency using PostgreSQL's `xmin` system column
-as a row version. When a row is read, EF Core remembers `xmin`; if another transaction
-commits a change first, `SaveChangesAsync` throws `DbUpdateConcurrencyException`.
+Optimistic concurrency is **opt-in** — only introduce it when the PRD or business requirements
+explicitly state rules about concurrent access (e.g., "two users must not borrow the last copy
+simultaneously"). Most simple CRUD apps do not need it.
 
-For many-to-many join table operations (where the parent row itself doesn't change), a
-`Version` shadow property is auto-incremented in a custom `SaveChangesAsync` override.
-This forces a row UPDATE on the parent aggregate, advancing `xmin` so concurrent writes
-are detected.
+When required, the architecture uses PostgreSQL's `xmin` system column as a row version.
+See **Appendix: Concurrency** at the end of this document for full implementation details
+(configuration, `SaveChangesAsync` override, and `Version` shadow property).
 
-Endpoints catch `DbUpdateConcurrencyException` and return `409 Conflict`, signalling the
-client to retry.
+The `GlobalExceptionHandler` already maps `DbUpdateConcurrencyException` to `409 Conflict`,
+so endpoints need no special handling.
 
 ---
 
@@ -113,7 +119,18 @@ Follow these architecture rules:
   - Endpoints are thin and orchestrate use cases.
 - Use DDD tactical patterns with minimal abstractions:
   - Strongly typed IDs (record struct).
-  - Aggregates default to sealed record with private setters.
+  - Value objects for ALL domain properties — never use bare primitives (`string`,
+    `int`, `decimal`) as aggregate properties or factory/method parameters when two
+    or more parameters share the same CLR type. Even when no complex validation
+    exists yet, the value type prevents accidental argument transposition at compile
+    time. A `readonly record struct` with a `From(...)` factory is the default shape.
+    Exception: a bare primitive is acceptable when a factory or method has only ONE
+    parameter of that CLR type (e.g., `Create(string name)`) — there is nothing to
+    confuse it with. Introduce a value type the moment a second parameter of the
+    same type is added.
+  - Entities (aggregates + child entities) are `sealed class` with private setters (reference equality; EF Core change tracker depends on this).
+  - Value objects and IDs remain `readonly record struct` (value equality is correct for these).
+  - DTOs / requests / responses are `record` (immutable data carriers).
   - Aggregate creation through static factory methods.
   - DbSet is treated as repository.
   - ApplicationDbContext is treated as unit of work.
@@ -122,8 +139,7 @@ Follow these architecture rules:
   in the endpoint — no service class for trivial orchestration.
 - Introduce a service class only when business logic spans multiple aggregates or
   involves complex invariant enforcement beyond a single aggregate boundary.
-- Handle optimistic concurrency via `xmin` (PostgreSQL row version) and a `Version`
-  shadow property for join-table-only changes.
+- Optimistic concurrency via `xmin` is opt-in — see Appendix: Concurrency.
 - Keep abstractions opinionated and intentionally small.
 
 ---
@@ -150,34 +166,66 @@ public readonly record struct ItemId(Guid Value)
 
 ---
 
-### `Domain/Items/Item.cs`
+### `Domain/Items/Title.cs`
 
-Aggregate root as a `sealed record`. Private setters enforce that state changes go through the
-domain model. The private parameterless constructor exists only for EF Core's materialiser.
-`Create` is the single authoritative factory — it owns all invariant checks.
+Value object wrapping a string property. Even without complex invariants, the distinct type
+prevents callers from accidentally passing an author where a title is expected — a compile-time
+guarantee that no amount of runtime validation can replicate.
 
 ```csharp
 namespace MyApp.Domain.Items;
 
-public sealed record Item
+public readonly record struct Title
+{
+    public string Value { get; }
+
+    private Title(string value) => Value = value;
+
+    public static Title From(string value)
+    {
+        var trimmed = value?.Trim() ?? string.Empty;
+        if (trimmed.Length == 0)
+            throw new DomainException("Title must not be empty.");
+        return new Title(trimmed);
+    }
+
+    public override string ToString() => Value;
+}
+```
+
+---
+
+### `Domain/Items/Item.cs`
+
+Aggregate root as a `sealed class`. Private setters enforce that state changes go through the
+domain model. The private parameterless constructor exists only for EF Core's materialiser.
+`Create` is the single authoritative factory — it owns all invariant checks.
+
+Entities use `sealed class` (not `record`) because EF Core's change tracker relies on reference
+equality. Two entities are the same if their ID matches — value equality from records would
+cause subtle tracking bugs.
+
+Note: the factory accepts `Title` (value object), not `string`. This makes argument
+transposition a compile-time error.
+
+```csharp
+namespace MyApp.Domain.Items;
+
+public sealed class Item
 {
     public ItemId Id { get; private set; }
 
-    public string Title { get; private set; } = string.Empty;
+    public Title Title { get; private set; }
 
     // Required by EF Core materialiser. Private so nothing outside EF can call it.
     private Item() { }
 
-    public static Item Create(string title)
+    public static Item Create(Title title)
     {
-        var trimmed = title?.Trim() ?? string.Empty;
-        if (trimmed.Length == 0)
-            throw new DomainException("Title must not be empty.");
-
         return new()
         {
             Id = ItemId.New(),
-            Title = trimmed
+            Title = title
         };
     }
 }
@@ -187,7 +235,7 @@ public sealed record Item
 
 ### `Domain/DomainException.cs`
 
-Single domain exception type. Endpoints catch it and map to `409 Conflict`.
+Single domain exception type. The global exception handler maps it to `409 Conflict`.
 
 ```csharp
 namespace MyApp.Domain;
@@ -199,7 +247,7 @@ public sealed class DomainException(string message) : Exception(message);
 
 ### `Domain/NotFoundException.cs`
 
-Thrown when an aggregate is not found. Endpoints catch it and map to `404 Not Found`.
+Thrown when an aggregate is not found. The global exception handler maps it to `404 Not Found`.
 
 ```csharp
 namespace MyApp.Domain;
@@ -292,8 +340,7 @@ public interface IItemQueries
 ### `Data/Item/ItemConfiguration.cs`
 
 Explicit EF mapping for strongly typed IDs via `HasConversion`. `ValueGeneratedNever` is required
-because the domain assigns the PK. `xmin` provides optimistic concurrency. `Version` shadow
-property forces row updates when only navigation changes occur.
+because the domain assigns the PK.
 
 ```csharp
 using MyApp.Domain.Items;
@@ -316,15 +363,9 @@ public sealed class ItemConfiguration : IEntityTypeConfiguration<Item>
             .ValueGeneratedNever();
 
         builder.Property(x => x.Title)
+            .HasConversion(t => t.Value, s => Title.From(s))
             .IsRequired()
             .HasMaxLength(500);
-
-        builder.Property<uint>("xmin")
-            .HasColumnType("xid")
-            .IsRowVersion();
-
-        builder.Property<int>("Version")
-            .HasDefaultValue(0);
     }
 }
 ```
@@ -334,9 +375,7 @@ public sealed class ItemConfiguration : IEntityTypeConfiguration<Item>
 ### `Data/ApplicationDbContext.cs` *(partial — core file)*
 
 The context is a `partial class` so each aggregate gets its own file for `IRepository<,>`
-implementation. The custom `SaveChangesAsync` auto-increments `Version` on aggregates whose
-navigations changed — this forces `xmin` to advance for optimistic concurrency on join-table
-operations.
+implementation.
 
 ```csharp
 using MyApp.Domain.Items;
@@ -358,35 +397,12 @@ public partial class ApplicationDbContext(DbContextOptions<ApplicationDbContext>
 
         throw new NotSupportedException(
             $"No repository registered for aggregate '{typeof(TAggregate).Name}' " +
-            $"with key '{typeof(TKey).Name}'.");
+            $"with key '{typeof(TKey).Name}'.\u0022);
     }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.ApplyConfiguration(new ItemConfiguration());
-    }
-
-    public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
-    {
-        // Auto-increment Version shadow property on tracked aggregates whose
-        // navigations changed (e.g., many-to-many join table inserts). This
-        // forces a row UPDATE so that xmin advances and optimistic concurrency
-        // detects conflicting writes.
-        ChangeTracker.DetectChanges();
-
-        foreach (var entry in ChangeTracker.Entries())
-        {
-            if (entry.State is EntityState.Detached or EntityState.Deleted)
-                continue;
-
-            if (entry.Metadata.FindProperty("Version") is null)
-                continue;
-
-            if (entry.Navigations.Any(n => n.IsModified))
-                entry.Property("Version").CurrentValue = (int)entry.Property("Version").CurrentValue! + 1;
-        }
-
-        return await base.SaveChangesAsync(cancellationToken);
     }
 }
 ```
@@ -655,31 +671,15 @@ public static class AssignItemEndpoint
             IItemAssignmentService service,
             CancellationToken cancellationToken) =>
         {
-            try
-            {
-                await service.AssignAsync(
-                    ItemId.From(itemId), OtherAggregateId.From(targetId), cancellationToken);
-                return Results.NoContent();
-            }
-            catch (NotFoundException)
-            {
-                return Results.NotFound();
-            }
-            catch (DomainException ex)
-            {
-                return Results.Conflict(new ErrorResponse(ex.Message));
-            }
-            catch (DbUpdateConcurrencyException)
-            {
-                return Results.Conflict(new ErrorResponse("Concurrent modification detected. Please retry."));
-            }
+            await service.AssignAsync(
+                ItemId.From(itemId), OtherAggregateId.From(targetId), cancellationToken);
+
+            return Results.NoContent();
         })
         .WithName("AssignItem");
 
         return app;
     }
-
-    public sealed record ErrorResponse(string Error);
 }
 ```
 
@@ -713,9 +713,14 @@ builder.Services.AddValidatorsFromAssemblyContaining<Program>();
 // Register services only when cross-aggregate logic exists:
 // builder.Services.AddScoped<IItemAssignmentService, ItemAssignmentService>();
 
+builder.Services.AddProblemDetails();
+builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
+
 builder.Services.AddOpenApi();
 
 var app = builder.Build();
+
+app.UseExceptionHandler();
 
 app.MapOpenApi();
 app.MapScalarApiReference();
@@ -957,6 +962,62 @@ public sealed class ItemEndpointTests(IntegrationTestWebAppFactory factory)
 
 ---
 
+### Workflow (Journey) Tests
+
+In addition to endpoint tests that validate individual operations, include a small number of
+**workflow tests** that verify multiple operations compose correctly across a full user journey.
+These catch integration bugs that isolated endpoint tests cannot detect (e.g., state not properly
+updated between steps).
+
+**Isolation strategy:**
+- Each workflow test class gets its own PostgreSQL container (via `IClassFixture` per class)
+- Implement `IAsyncLifetime` on the test class to reset non-seed data before each `[Fact]`
+- This guarantees each journey starts with a pristine database
+
+**Guidelines:**
+- Keep workflow tests to the high-value journeys only (3–5 per bounded context)
+- Each `[Fact]` is a complete story with numbered steps and inline comments
+- Do NOT duplicate edge-case coverage already handled by endpoint tests
+- Place in a `Workflows/` folder to signal their different intent
+
+```csharp
+using System.Net;
+using System.Net.Http.Json;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace MyApp.IntegrationTests.Workflows;
+
+public sealed class ItemWorkflowTests(IntegrationTestWebAppFactory factory)
+    : IntegrationTestBase(factory), IAsyncLifetime
+{
+    public async Task InitializeAsync()
+    {
+        // Reset to seed-only state before each journey test
+        using var scope = Factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        db.Items.RemoveRange(db.Items);
+        await db.SaveChangesAsync();
+    }
+
+    public Task DisposeAsync() => Task.CompletedTask;
+
+    [Fact]
+    public async Task CreateThenRetrieve_FullLifecycle()
+    {
+        // 1. Create an item
+        var createResponse = await Client.PostAsync("/api/items", null);
+        Assert.Equal(HttpStatusCode.Created, createResponse.StatusCode);
+        var created = await createResponse.Content.ReadFromJsonAsync<IdResponse>();
+
+        // 2. Retrieve it
+        var getResponse = await Client.GetAsync($"/api/items/{created!.Id}");
+        Assert.Equal(HttpStatusCode.OK, getResponse.StatusCode);
+    }
+}
+```
+
+---
+
 ## Constraints
 
 - Do not introduce extra repository/service/specification abstractions beyond the above.
@@ -965,7 +1026,7 @@ public sealed class ItemEndpointTests(IntegrationTestWebAppFactory factory)
 - Keep code concise and practical.
 - Prefer immutable domain modeling defaults.
 - Use explicit EF mapping for strongly typed IDs.
-- Handle optimistic concurrency via `xmin` + `Version` shadow property.
+- Optimistic concurrency (`xmin` + `Version`) is opt-in — only when PRD requires it (see Appendix).
 - No `Update` method on `IRepository` — EF change-tracking makes it redundant.
 - No `Rollback` on `IUnitOfWork` — scope lifetime and EF optimistic concurrency handle it.
 - No separate `IRepository` and `IUnitOfWork` implementations — `ApplicationDbContext` IS both.
@@ -974,6 +1035,8 @@ public sealed class ItemEndpointTests(IntegrationTestWebAppFactory factory)
 - Always register OpenAPI (`AddOpenApi` / `MapOpenApi`) and Scalar (`MapScalarApiReference`) for endpoint testing UI.
 - Root path (`/`) redirects to `/scalar/v1` so Docker Desktop port links open the Scalar UI.
 - Solution root includes a `docker-compose.yml` with PostgreSQL and the app container.
+- No magic numbers — domain policy values (limits, durations, thresholds) must be named constants
+  on the relevant class (e.g., `public const int MaxActiveLoansPerMember = 3;`).
 
 ---
 
@@ -1177,6 +1240,213 @@ public static class ItemRequestMappings
 | Successful creation         | `201 Created`      |
 | Successful mutation (no body) | `204 No Content` |
 
+### Global Exception Handler
+
+A single `IExceptionHandler` maps domain exceptions to RFC 7807 ProblemDetails responses.
+This eliminates repetitive try/catch blocks in endpoints — they stay pure happy-path code.
+
+```csharp
+using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using MyApp.Domain;
+
+namespace MyApp.Infrastructure;
+
+public sealed class GlobalExceptionHandler : IExceptionHandler
+{
+    public async ValueTask<bool> TryHandleAsync(
+        HttpContext context, Exception exception, CancellationToken cancellationToken)
+    {
+        var (statusCode, title) = exception switch
+        {
+            NotFoundException => (StatusCodes.Status404NotFound, "Not Found"),
+            DomainException => (StatusCodes.Status409Conflict, "Domain Rule Violation"),
+            DbUpdateConcurrencyException => (StatusCodes.Status409Conflict, "Concurrent Modification"),
+            _ => (0, (string?)null)
+        };
+
+        if (statusCode == 0)
+            return false;
+
+        context.Response.StatusCode = statusCode;
+        await context.Response.WriteAsJsonAsync(new ProblemDetails
+        {
+            Status = statusCode,
+            Title = title,
+            Detail = exception.Message
+        }, cancellationToken);
+
+        return true;
+    }
+}
+```
+
+**Registration in `Program.cs`:**
+
+```csharp
+builder.Services.AddProblemDetails();
+builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
+
+// ...
+
+app.UseExceptionHandler();
+```
+
+**Endpoint style (no try/catch):**
+
+Endpoints do NOT catch `DomainException`, `NotFoundException`, or `DbUpdateConcurrencyException`.
+They let exceptions propagate to the global handler. The only endpoint-level check that remains
+is an explicit `null` check after `TryFindAsync` (for cases where "not found" is a routing
+concern rather than a domain rule).
+
+```csharp
+app.MapPost("/api/items/{id:guid}/retire", async (
+    Guid id,
+    IUnitOfWork unitOfWork,
+    CancellationToken cancellationToken) =>
+{
+    var repository = unitOfWork.GetRepository<Item, ItemId>();
+    var item = await repository.TryFindAsync(ItemId.From(id), cancellationToken);
+    if (item is null)
+        return Results.NotFound();
+
+    item.Retire();
+    await unitOfWork.SaveChangesAsync(cancellationToken);
+    return Results.NoContent();
+});
+```
+
+---
+
+### Structured Logging
+
+ASP.NET Core provides built-in structured logging via `ILogger<T>`. No third-party packages needed.
+
+**What logs for free (no custom code):**
+
+| Source | What it logs | Log level | Category prefix |
+|--------|-------------|-----------|-----------------|
+| Kestrel | Request start/end, status code, duration | Information | `Microsoft.AspNetCore.Hosting` |
+| Routing | Matched endpoint name | Debug | `Microsoft.AspNetCore.Routing` |
+| EF Core | Generated SQL queries | Debug | `Microsoft.EntityFrameworkCore.Database.Command` |
+| EF Core | Migrations applied | Information | `Microsoft.EntityFrameworkCore.Migrations` |
+
+These appear in the console during development automatically. Adjust visibility via `appsettings.json`:
+
+```json
+{
+  "Logging": {
+    "LogLevel": {
+      "Default": "Information",
+      "Microsoft.AspNetCore": "Warning",
+      "Microsoft.EntityFrameworkCore.Database.Command": "Information"
+    }
+  }
+}
+```
+
+**Custom logging — `[LoggerMessage]` source generator:**
+
+For application-specific log events (exception handling, business-significant actions), use the
+compile-time source generator. Zero-allocation, strongly typed, no external packages.
+
+```csharp
+using Microsoft.Extensions.Logging;
+
+namespace MyApp.Infrastructure;
+
+public static partial class Log
+{
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Domain exception: {ExceptionMessage}")]
+    public static partial void DomainExceptionOccurred(ILogger logger, string exceptionMessage);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Entity not found: {ExceptionMessage}")]
+    public static partial void NotFoundOccurred(ILogger logger, string exceptionMessage);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Concurrency conflict: {ExceptionMessage}")]
+    public static partial void ConcurrencyConflict(ILogger logger, string exceptionMessage);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Unhandled exception")]
+    public static partial void UnhandledException(ILogger logger, Exception exception);
+}
+```
+
+**Usage in `GlobalExceptionHandler`:**
+
+The exception handler injects `ILogger<GlobalExceptionHandler>` and calls the source-generated
+methods to produce structured log entries before writing the ProblemDetails response.
+
+```csharp
+public sealed class GlobalExceptionHandler(ILogger<GlobalExceptionHandler> logger) : IExceptionHandler
+{
+    public async ValueTask<bool> TryHandleAsync(
+        HttpContext context, Exception exception, CancellationToken cancellationToken)
+    {
+        var (statusCode, title) = exception switch
+        {
+            NotFoundException => (StatusCodes.Status404NotFound, "Not Found"),
+            DomainException => (StatusCodes.Status409Conflict, "Domain Rule Violation"),
+            DbUpdateConcurrencyException => (StatusCodes.Status409Conflict, "Concurrent Modification"),
+            _ => (0, (string?)null)
+        };
+
+        if (statusCode == 0)
+        {
+            Log.UnhandledException(logger, exception);
+            return false;
+        }
+
+        switch (exception)
+        {
+            case NotFoundException:
+                Log.NotFoundOccurred(logger, exception.Message);
+                break;
+            case DomainException:
+                Log.DomainExceptionOccurred(logger, exception.Message);
+                break;
+            case DbUpdateConcurrencyException:
+                Log.ConcurrencyConflict(logger, exception.Message);
+                break;
+        }
+
+        context.Response.StatusCode = statusCode;
+        await context.Response.WriteAsJsonAsync(new ProblemDetails
+        {
+            Status = statusCode,
+            Title = title,
+            Detail = exception.Message
+        }, cancellationToken);
+
+        return true;
+    }
+}
+```
+
+**Production JSON output (no packages, just config):**
+
+```json
+// appsettings.Production.json
+{
+  "Logging": {
+    "LogLevel": {
+      "Default": "Information",
+      "Microsoft.AspNetCore": "Warning",
+      "Microsoft.EntityFrameworkCore": "Warning"
+    },
+    "Console": {
+      "FormatterName": "json"
+    }
+  }
+}
+```
+
+**Conventions:**
+- Do NOT add `ILogger` to endpoints — ASP.NET Core request logging already covers request/response lifecycle.
+- Use `[LoggerMessage]` source generator in `Infrastructure/Log.cs` for custom log events.
+- Log in the `GlobalExceptionHandler` and in services where business-significant actions occur.
+- Use named parameters (`{BookId}`, `{MemberId}`) for structured fields — never string interpolation.
+
 ---
 
 ## Adding a Second Aggregate (checklist)
@@ -1184,8 +1454,8 @@ public static class ItemRequestMappings
 When adding, e.g., `Order` with `OrderId`:
 
 1. `Domain/Order/OrderId.cs` — `readonly record struct` wrapping `Guid`.
-2. `Domain/Order/Order.cs` — `sealed record` with `static Create(...)`.
-3. `Data/Order/OrderConfiguration.cs` — `IEntityTypeConfiguration<Order>` with `HasConversion`, `xmin`, `Version`.
+2. `Domain/Order/Order.cs` — `sealed class` with `static Create(...)`.
+3. `Data/Order/OrderConfiguration.cs` — `IEntityTypeConfiguration<Order>` with `HasConversion`.
 4. `Data/Order/ApplicationDbContextOrder.cs` — partial implementing `IRepository<Order, OrderId>`.
 5. `Data/ApplicationDbContext.cs` — add `: IRepository<Order, OrderId>` to the class declaration and `ApplyConfiguration(new OrderConfiguration())` in `OnModelCreating`.
 6. `Data/Order/IOrderQueries.cs` + `Data/Order/DbContextOrderQueries.cs` — read side.
@@ -1198,7 +1468,7 @@ When two aggregates need coordinated mutation (e.g., assigning an Item to an Ord
 
 1. `Services/ItemOrderAssignment/IItemOrderAssignmentService.cs` — interface.
 2. `Services/ItemOrderAssignment/ItemOrderAssignmentService.cs` — implementation.
-3. `Endpoints/ItemOrderAssignment/AssignItemToOrderEndpoint.cs` — catches `NotFoundException`, `DomainException`, `DbUpdateConcurrencyException`.
+3. `Endpoints/ItemOrderAssignment/AssignItemToOrderEndpoint.cs` — calls service; exceptions propagate to `GlobalExceptionHandler`.
 4. Wire service in `Program.cs`.
 
 ---
@@ -1237,7 +1507,7 @@ public readonly record struct PartId(Guid Value)
 }
 
 // ── Child entity ──
-public sealed record Part
+public sealed class Part
 {
     public PartId Id { get; private set; }
     public string Name { get; private set; } = string.Empty;
@@ -1253,7 +1523,7 @@ public sealed record Part
 }
 
 // ── Aggregate root with child collection ──
-public sealed record Item
+public sealed class Item
 {
     public ItemId Id { get; private set; }
 
@@ -1378,18 +1648,12 @@ app.MapPost("/api/items/{itemId:guid}/parts", async (
     if (item is null)
         return Results.NotFound();
 
-    try
-    {
-        var part = item.AddPart(request.Name);
-        await unitOfWork.SaveChangesAsync(cancellationToken);
-        return Results.Created(
-            $"/api/items/{itemId}/parts/{part.Id.Value}",
-            new PartResponse(part.Id.Value, part.Name));
-    }
-    catch (DomainException ex)
-    {
-        return Results.Conflict(new { error = ex.Message });
-    }
+    var part = item.AddPart(request.Name);
+    await unitOfWork.SaveChangesAsync(cancellationToken);
+
+    return Results.Created(
+        $"/api/items/{itemId}/parts/{part.Id.Value}",
+        new PartResponse(part.Id.Value, part.Name));
 });
 ```
 
@@ -1414,7 +1678,80 @@ app.MapPost("/api/items/{itemId:guid}/parts", async (
 - A running Web API with write and query endpoints.
 - Clean folder-level dependency boundaries enforced by convention.
 - Minimal but expressive DDD structure with low boilerplate.
-- Optimistic concurrency that detects conflicting writes on both direct column changes and join-table-only changes.
 - Transaction script for simple mutations; service classes only for cross-aggregate logic.
 - Integration tests with real PostgreSQL via Testcontainers, structured to mirror src layout.
 - EF Core is the only infrastructure dependency — no Mediator, no extra libraries.
+- Global exception handling via ProblemDetails — endpoints are pure happy-path code.
+
+---
+
+## Appendix: Concurrency (Opt-in)
+
+Add this when the PRD explicitly requires optimistic concurrency (e.g., "two users must not
+borrow the last copy simultaneously").
+
+### 1. Entity Configuration — add `xmin` + `Version`
+
+```csharp
+// Inside Configure(EntityTypeBuilder<Item> builder):
+
+builder.Property<uint>("xmin")
+    .HasColumnType("xid")
+    .IsRowVersion();
+
+builder.Property<int>("Version")
+    .HasDefaultValue(0);
+```
+
+`xmin` is PostgreSQL's built-in row version — EF Core uses it to detect concurrent writes
+on direct column changes. `Version` is a shadow property incremented when only navigations
+change (join-table inserts/removes don't touch the parent row otherwise).
+
+### 2. Custom `SaveChangesAsync` — auto-increment `Version`
+
+```csharp
+public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+{
+    ChangeTracker.DetectChanges();
+
+    foreach (var entry in ChangeTracker.Entries())
+    {
+        if (entry.State is EntityState.Detached or EntityState.Deleted)
+            continue;
+
+        if (entry.Metadata.FindProperty("Version") is null)
+            continue;
+
+        if (entry.Navigations.Any(n => n.IsModified))
+            entry.Property("Version").CurrentValue = (int)entry.Property("Version").CurrentValue! + 1;
+    }
+
+    return await base.SaveChangesAsync(cancellationToken);
+}
+```
+
+Place this override in `ApplicationDbContext`. It forces a row UPDATE on the parent aggregate
+when navigations change, advancing `xmin` so concurrent writes are detected.
+
+### 3. GlobalExceptionHandler mapping
+
+The `GlobalExceptionHandler` already maps `DbUpdateConcurrencyException` → `409 Conflict`.
+No endpoint-level catch is needed.
+
+### 4. When to use
+
+- PRD states a resource must not be double-allocated.
+- Business rule: "first writer wins" or "detect stale writes".
+- If your domain is purely append-only or single-user, skip this entirely.
+
+---
+
+## Changelog
+
+| Date | Change |
+|------|--------|
+| 2026-05-14 | Entities (aggregates + child entities) changed from `sealed record` to `sealed class` — EF Core change tracker relies on reference equality. Value objects and IDs remain `readonly record struct`. |
+| 2026-05-14 | Optimistic concurrency (`xmin` + `Version` shadow property + custom `SaveChangesAsync`) made opt-in — only introduce when PRD/business requirements explicitly state concurrency rules. |
+| 2026-05-14 | Added `GlobalExceptionHandler` (`IExceptionHandler`) — maps domain exceptions to RFC 7807 ProblemDetails. Endpoints no longer use try/catch for `DomainException`/`NotFoundException`/`DbUpdateConcurrencyException`. |
+| 2026-05-14 | Added structured logging section — `[LoggerMessage]` source generator in `Infrastructure/Log.cs`, no third-party packages. Documents built-in ASP.NET Core/EF Core log categories. |
+| 2026-05-14 | Added "no magic numbers" constraint — domain policy values must be named constants on the relevant class. |

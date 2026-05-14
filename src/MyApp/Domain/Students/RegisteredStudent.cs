@@ -1,6 +1,6 @@
 namespace MyApp.Domain.Students;
 
-public sealed record RegisteredStudent : Student
+public sealed class RegisteredStudent : Student
 {
     // Required by EF Core materialiser.
     private RegisteredStudent() { }

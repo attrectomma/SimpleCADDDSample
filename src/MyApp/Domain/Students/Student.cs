@@ -1,6 +1,6 @@
 namespace MyApp.Domain.Students;
 
-public abstract record Student
+public abstract class Student
 {
     public StudentId Id { get; private set; }
 

@@ -6,6 +6,7 @@ namespace MyApp.IntegrationTests;
 public abstract class IntegrationTestBase(IntegrationTestWebAppFactory factory)
     : IClassFixture<IntegrationTestWebAppFactory>
 {
+    protected IntegrationTestWebAppFactory Factory { get; } = factory;
     protected readonly HttpClient Client = factory.CreateClient();
 
     protected static object ValidAddressRequest => new

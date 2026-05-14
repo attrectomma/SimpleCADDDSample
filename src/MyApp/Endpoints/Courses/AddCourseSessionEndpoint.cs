@@ -1,6 +1,5 @@
 using FluentValidation;
 using MyApp.Data;
-using MyApp.Domain;
 using MyApp.Domain.Courses;
 
 namespace MyApp.Endpoints.Courses;
@@ -25,19 +24,12 @@ public static class AddCourseSessionEndpoint
             if (course is null)
                 return Results.NotFound();
 
-            try
-            {
-                var session = course.AddSession(request.Title, request.StartDate, request.EndDate);
-                await unitOfWork.SaveChangesAsync(cancellationToken);
+            var session = course.AddSession(request.Title, request.StartDate, request.EndDate);
+            await unitOfWork.SaveChangesAsync(cancellationToken);
 
-                return Results.Created(
-                    $"/api/courses/{courseId}/sessions/{session.Id.Value}",
-                    new SessionResponse(session.Id.Value, session.Title, session.StartDate, session.EndDate));
-            }
-            catch (DomainException ex)
-            {
-                return Results.Conflict(new { error = ex.Message });
-            }
+            return Results.Created(
+                $"/api/courses/{courseId}/sessions/{session.Id.Value}",
+                new SessionResponse(session.Id.Value, session.Title, session.StartDate, session.EndDate));
         })
         .WithName("AddCourseSession");
 

@@ -2,8 +2,10 @@ using MyApp.Domain.Courses;
 
 namespace MyApp.Domain.Students;
 
-public sealed record ApprovedStudent : Student
+public sealed class ApprovedStudent : Student
 {
+    public const int MaxCourseSubscriptions = 3;
+
     // Non-readonly so EF Core can swap in its own change-tracking collection on materialisation.
     private List<Course> _courses = [];
     public IReadOnlyList<Course> Courses => _courses.AsReadOnly();
@@ -20,8 +22,8 @@ public sealed record ApprovedStudent : Student
         if (_courses.Any(c => c.Id == course.Id))
             throw new DomainException("Student is already subscribed to this course.");
 
-        if (_courses.Count >= 3)
-            throw new DomainException("Student cannot subscribe to more than 3 courses.");
+        if (_courses.Count >= MaxCourseSubscriptions)
+            throw new DomainException($"Student cannot subscribe to more than {MaxCourseSubscriptions} courses.");
 
         _courses.Add(course);
     }

@@ -2,7 +2,7 @@ using MyApp.Domain.Students;
 
 namespace MyApp.Domain.Courses;
 
-public sealed record Course
+public sealed class Course
 {
     public CourseId Id { get; private set; }
     public CourseTitle Title { get; private set; }

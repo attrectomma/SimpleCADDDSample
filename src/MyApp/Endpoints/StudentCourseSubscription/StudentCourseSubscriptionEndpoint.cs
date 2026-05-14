@@ -1,5 +1,3 @@
-using Microsoft.EntityFrameworkCore;
-using MyApp.Domain;
 using MyApp.Domain.Courses;
 using MyApp.Domain.Students;
 using MyApp.Services.StudentCourseSubscription;
@@ -16,29 +14,12 @@ public static class StudentCourseSubscriptionEndpoint
             IStudentSubscriptionService service,
             CancellationToken cancellationToken) =>
         {
-            try
-            {
-                await service.SubscribeAsync(
-                    StudentId.From(studentId), CourseId.From(courseId), cancellationToken);
-                return Results.NoContent();
-            }
-            catch (NotFoundException)
-            {
-                return Results.NotFound();
-            }
-            catch (DomainException ex)
-            {
-                return Results.Conflict(new ErrorResponse(ex.Message));
-            }
-            catch (DbUpdateConcurrencyException)
-            {
-                return Results.Conflict(new ErrorResponse("Concurrent modification detected. Please retry."));
-            }
+            await service.SubscribeAsync(
+                StudentId.From(studentId), CourseId.From(courseId), cancellationToken);
+            return Results.NoContent();
         })
         .WithName("SubscribeStudentToCourse");
 
         return app;
     }
-
-    public sealed record ErrorResponse(string Error);
 }
